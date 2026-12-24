@@ -7,7 +7,7 @@ on:
 
 jobs:
   Renew-bot:
-    runs-on: ubuntu-24.04
+    runs-on: windows-latest
     permissions:
       actions: write
       contents: read
@@ -20,19 +20,19 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装系统依赖和 Python 依赖
+      - name: 🛠️ 安装 Python 依赖
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
-          pip install seleniumbase requests
+          pip install seleniumbase requests pyautogui
           seleniumbase install chromedriver
 
       - name: ⚙ 设置代理 (sing-box)
         continue-on-error: true
+        shell: pwsh
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./setup_proxy.ps1
 
       - name: 🚀 运行续期脚本
         env:
@@ -40,20 +40,33 @@ jobs:
           PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
-          xvfb-run --auto-servernum python3 app.py
+          python app.py
+
+      - name: 📤 上传 Turnstile 调试截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnstile-debug
+          path: |
+            turnstile_debug.png
+            turnstile_after.png
+            turnstile_failed.png
+          if-no-files-found: ignore
 
       - name: 🧽 清理进程和临时文件
         if: always()
+        shell: pwsh
         run: |
-          pkill -f sing-box || true
-          pkill -f chromedriver || true
-          pkill -f chrome || true
-          pkill -f Xvfb || true
-          rm -f sing-box sing-box-config.json sing-box.log
+          Get-Process sing-box,chromedriver,chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item -Force -ErrorAction SilentlyContinue sing-box.exe, sing-box-config.json, sing-box.log, sing-box.err, *.zip
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue sing-box-*-windows-amd64
 
       - name: 🧹 清理旧的工作流运行记录
         if: always()
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
