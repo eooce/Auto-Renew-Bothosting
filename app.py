@@ -12,10 +12,10 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 # 环境变量配置(可以直接私库在双引号里填写)
-EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱必填，登录和通知使用
-PASSWORD      = os.environ.get("PASSWORD") or ""        # 主用密码登录方式, 失败时才使用,必须填写
-TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
-TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token 
+EMAIL         = os.environ.get("EMAIL") or "wxxuux@gmail.com"           # 邮箱必填，登录和通知使用
+PASSWORD      = os.environ.get("PASSWORD") or "Lkwn36257@"        # 主用密码登录方式, 失败时才使用,必须填写
+TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or "6018078561"      # TG chat id,不填写不通知，需和bot token一起填写生效
+TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or "7535846002:AAF-b51hzSRufs1UGt6o-9hZEvVB5wwMJOM"    # TG bot token 
 
 BASE_URL = "https://bot-hosting.net"
 
@@ -305,23 +305,86 @@ return false;
 """
 
 
+# 广告插页 iframe 通常跨域 (googleads), 顶层 JS 看不到里面的 Close/Done;
+# 用大尺寸覆盖视口的 iframe 判断插页是否还在
+AD_VIGNETTE_BIG_IFRAME_JS = """
+var ifr = document.querySelectorAll('iframe');
+for (var i = 0; i < ifr.length; i++) {
+    var s = (ifr[i].src || '');
+    if (s.indexOf('challenges.cloudflare.com') >= 0) continue;
+    var r = ifr[i].getBoundingClientRect();
+    if (r.width >= window.innerWidth * 0.6 && r.height >= window.innerHeight * 0.6) return true;
+}
+return false;
+"""
+
+
 def is_ad_vignette(sb) -> bool:
+    # 注意: 不用 URL 里的 #google_vignette 判断 (关闭后 hash 可能残留),
+    # 以页面实际可见的 Close 元素或大尺寸广告 iframe 为准
     try:
         if js(sb, AD_VIGNETTE_DETECT_JS, False):
             return True
     except Exception:
         pass
     try:
-        return "google_vignette" in (sb.get_current_url() or "")
+        return bool(js(sb, AD_VIGNETTE_BIG_IFRAME_JS, False))
     except Exception:
         return False
+
+
+def _close_ad_in_iframes(sb) -> bool:
+    """切进广告 iframe 里点 Close / Done (跨域 iframe 只能用 WebDriver 切帧)。"""
+    try:
+        frames = sb.find_elements("iframe")
+    except Exception:
+        return False
+    xpaths = [
+        '//*[normalize-space(.)="Close"]',
+        '//*[@aria-label="Close"]',
+        '//*[normalize-space(.)="Done"]',
+    ]
+    for f in frames:
+        try:
+            sb.switch_to_frame(f)
+        except Exception:
+            try:
+                sb.switch_to_default_content()
+            except Exception:
+                pass
+            continue
+        clicked = False
+        for xp in xpaths:
+            try:
+                els = sb.find_elements(xp, by="xpath")
+            except Exception:
+                els = []
+            for el in els:
+                try:
+                    if el.is_displayed():
+                        el.click()
+                        clicked = True
+                        break
+                except Exception:
+                    pass
+            if clicked:
+                break
+        try:
+            sb.switch_to_default_content()
+        except Exception:
+            pass
+        if clicked:
+            return True
+    return False
 
 
 def close_ad_vignette(sb) -> bool:
     try:
-        return bool(js(sb, AD_VIGNETTE_CLOSE_JS, False))
+        if js(sb, AD_VIGNETTE_CLOSE_JS, False):
+            return True
     except Exception:
-        return False
+        pass
+    return _close_ad_in_iframes(sb)
 
 
 def wait_turnstile_present(sb, timeout=12, interval=1.0) -> bool:
@@ -737,9 +800,7 @@ def main():
             try:
                 sb.sleep(2)
                 sb.click(outer_renew_selector)
-                sb.sleep(2)
-                # 点击后常弹出 Google 广告/问卷插页, 刷新页面即可清除;
-                # 刷新后再重新点击续期按钮, 进入续期弹窗
+                sb.sleep(5)
                 print("🔄 刷新页面清除可能的广告插页...")
                 sb.refresh()
                 sb.wait_for_ready_state_complete()
