@@ -737,6 +737,15 @@ def main():
             try:
                 sb.sleep(2)
                 sb.click(outer_renew_selector)
+                sb.sleep(2)
+                # 点击后常弹出 Google 广告/问卷插页, 刷新页面即可清除;
+                # 刷新后再重新点击续期按钮, 进入续期弹窗
+                print("🔄 刷新页面清除可能的广告插页...")
+                sb.refresh()
+                sb.wait_for_ready_state_complete()
+                sb.sleep(3)
+                print("🔄 重新点击外部续期按钮, 等待验证窗口...")
+                sb.click(outer_renew_selector)
                 sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
