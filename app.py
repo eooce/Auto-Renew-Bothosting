@@ -272,119 +272,296 @@ def apply_timezone(sb, tz="Asia/Tokyo") -> None:
         pass
 
 
-# 广告插页 (google_vignette) 检测/关闭: 点击续期按钮后偶尔弹出, 顶部有 "Close"
-# 注意: 取面积最小的 "Close" 元素 (父容器 textContent 也是 Close, 点父容器无效)
-_AD_VIGNETTE_FIND_JS = """
-function findCloseBtn() {
-    var best = null, bestArea = 1e12;
-    var els = document.querySelectorAll('div, span, button, a, [role="button"]');
-    for (var i = 0; i < els.length; i++) {
-        var e = els[i];
-        if ((e.textContent || '').trim() === 'Close') {
-            var r = e.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0 && r.top < 120) {
-                var area = r.width * r.height;
-                if (area < bestArea) { bestArea = area; best = e; }
-            }
-        }
-    }
-    return best;
-}
-"""
+# ---------- Google 广告弹窗 (点击外部续期按钮后偶发) ----------
+# 关闭按钮在跨域广告 iframe 里 (interstitial_ad_frame), 顶层页面查不到, 必须切进 iframe 再点:
+#   div#dismiss-button.close-button-outer[role="button"][aria-label="Close ad"]
+#     > div#dismiss-button-element.close-button > div.continue-prompt-text "Close"
+# 点最内层的 Close 文字 (事件冒泡到 #dismiss-button); 外层是横贯顶部的容器, 点它的中心点不到文字
+AD_CLOSE_SELECTORS = ('.continue-prompt-text', '#dismiss-button-element', '#dismiss-button')
+AD_CLOSE_XPATHS = ('//*[normalize-space(text())="Close"]', '//*[normalize-space(text())="Done"]')
+_RECT_JS = "var r = arguments[0].getBoundingClientRect(); return [r.left, r.top, r.width, r.height];"
 
-AD_VIGNETTE_DETECT_JS = _AD_VIGNETTE_FIND_JS + """
-var href = location.href || '';
-if (href.indexOf('google_vignette') >= 0) return true;
-return findCloseBtn() !== null;
-"""
-
-AD_VIGNETTE_CLOSE_JS = _AD_VIGNETTE_FIND_JS + """
-var btn = findCloseBtn();
-if (btn) { btn.click(); return true; }
-return false;
-"""
-
-
-# 广告插页 iframe 通常跨域 (googleads), 顶层 JS 看不到里面的 Close/Done;
-# 用大尺寸覆盖视口的 iframe 判断插页是否还在
-AD_VIGNETTE_BIG_IFRAME_JS = """
+# 盖住视口中心 / 占视口一半以上的非 Turnstile iframe => 广告弹窗还在
+AD_VIGNETTE_IFRAME_JS = """
+var vw = window.innerWidth, vh = window.innerHeight;
 var ifr = document.querySelectorAll('iframe');
 for (var i = 0; i < ifr.length; i++) {
-    var s = (ifr[i].src || '');
+    var s = (ifr[i].src || '') + '|' + (ifr[i].id || '');
     if (s.indexOf('challenges.cloudflare.com') >= 0) continue;
     var r = ifr[i].getBoundingClientRect();
-    if (r.width >= window.innerWidth * 0.6 && r.height >= window.innerHeight * 0.6) return true;
+    var coversCenter = r.left <= vw / 2 && r.right >= vw / 2 && r.top <= vh / 2 && r.bottom >= vh / 2;
+    if (coversCenter || (r.width >= vw / 2 && r.height >= vh / 2)) return true;
 }
 return false;
+"""
+
+# 广告专属的节点出现在顶层文档里 (不在 iframe 里的情况)
+AD_VIGNETTE_NODE_JS = """
+return document.querySelector('#dismiss-button, #dismiss-button-element, .continue-prompt-text') !== null;
 """
 
 
 def is_ad_vignette(sb) -> bool:
-    # 注意: 不用 URL 里的 #google_vignette 判断 (关闭后 hash 可能残留),
-    # 以页面实际可见的 Close 元素或大尺寸广告 iframe 为准
+    """页面上是否盖着广告弹窗 (只认可见的广告 iframe / 广告节点, 不看 URL hash -- 关闭后 hash 可能残留)"""
+    for script in (AD_VIGNETTE_IFRAME_JS, AD_VIGNETTE_NODE_JS):
+        try:
+            if js(sb, script, False):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _ad_close_el(sb, generic=False):
+    """当前文档里的广告 Close 按钮: 优先最内层的文字节点。
+    返回 (元素, 视口坐标 [x, y, w, h], 命中的选择器) 或 (None, None, None)"""
+    groups = [("css selector", s) for s in AD_CLOSE_SELECTORS]
+    if generic:   # 其他样式的插页 (如 "Done" 按钮), 只认文字就是 Close/Done 的叶子节点
+        groups += [("xpath", x) for x in AD_CLOSE_XPATHS]
+    seen = set()
+    cands = []
+    for by, sel in groups:
+        try:
+            els = sb.driver.find_elements(by, sel)
+        except Exception:
+            continue
+        for el in els:
+            try:
+                if not el.is_displayed():
+                    continue
+                r = sb.driver.execute_script(_RECT_JS, el)
+            except Exception:
+                continue
+            if r and r[2] > 0 and r[3] > 0 and el.id not in seen:
+                seen.add(el.id)
+                cands.append((el, r, sel))
+    if not cands:
+        return None, None, None
+    cands.sort(key=lambda t: t[1][2] * t[1][3])   # 面积从小到大: 最内层优先
+    return cands[0]
+
+
+def _click_ad_close(sb):
+    """点一下广告的 Close (WebDriver 真实点击), 返回它在顶层视口里的坐标 [x, y]; 找不到返回 None。
+    调用前后都在顶层文档里。"""
+    pos = None
+    # 1) Close 直接在顶层页面里
     try:
-        if js(sb, AD_VIGNETTE_DETECT_JS, False):
-            return True
+        el, r, where = _ad_close_el(sb)
+        if el is not None:
+            el.click()
+            pos = [r[0] + r[2] / 2, r[1] + r[3] / 2, f"{where} (顶层页面)"]
     except Exception:
         pass
-    try:
-        return bool(js(sb, AD_VIGNETTE_BIG_IFRAME_JS, False))
-    except Exception:
-        return False
-
-
-def _close_ad_in_iframes(sb) -> bool:
-    """切进广告 iframe 里点 Close / Done (跨域 iframe 只能用 WebDriver 切帧)。"""
-    try:
-        frames = sb.find_elements("iframe")
-    except Exception:
-        return False
-    xpaths = [
-        '//*[normalize-space(.)="Close"]',
-        '//*[@aria-label="Close"]',
-        '//*[normalize-space(.)="Done"]',
-    ]
-    for f in frames:
+    # 2) Close 在广告 iframe 里 (跨域, 只能切进去): 最多看两层嵌套
+    if pos is None:
         try:
-            sb.switch_to_frame(f)
-        except Exception:
+            pos = _find_ad_close(sb, 0)
+        finally:
             try:
                 sb.switch_to_default_content()
             except Exception:
                 pass
+    return pos
+
+
+def _find_ad_close(sb, depth):
+    """在当前文档的各个大尺寸 iframe 里找广告 Close 并点击; 返回 Close 在当前文档视口里的坐标。
+    返回时已切回当前文档。"""
+    try:
+        frames = sb.driver.find_elements("css selector", "iframe")
+    except Exception:
+        return None
+    for f in frames:
+        try:
+            fr = sb.driver.execute_script(_RECT_JS, f)   # iframe 在当前文档里的位置
+            if not fr or fr[2] < 200 or fr[3] < 100:     # 太小的不是广告弹窗
+                continue
+            sb.driver.switch_to.frame(f)
+        except Exception:
             continue
-        clicked = False
-        for xp in xpaths:
-            try:
-                els = sb.find_elements(xp, by="xpath")
-            except Exception:
-                els = []
-            for el in els:
+        pos = None
+        try:
+            el, r, where = _ad_close_el(sb, generic=True)
+            if el is not None:
                 try:
-                    if el.is_displayed():
-                        el.click()
-                        clicked = True
-                        break
+                    el.click()
                 except Exception:
                     pass
-            if clicked:
-                break
+                pos = [fr[0] + r[0] + r[2] / 2, fr[1] + r[1] + r[3] / 2,
+                       f"{where} (iframe 第 {depth + 1} 层)"]
+            elif depth < 2:
+                sub = _find_ad_close(sb, depth + 1)
+                if sub:
+                    pos = [fr[0] + sub[0], fr[1] + sub[1], sub[2]]
+        finally:
+            try:
+                sb.driver.switch_to.parent_frame()
+            except Exception:
+                sb.driver.switch_to.default_content()
+                return None
+        if pos:
+            return pos
+    return None
+
+
+def _uc_connect(sb) -> bool:
+    """UC 模式下 sb.open() 之后 chromedriver 是断开的 (SeleniumBase 改走 CDP),
+    直接调 sb.driver.xxx (切 iframe 等) 会连不上。这里先把它连上。
+    返回调用前是否已连接 (True 表示本来就是连着的)。"""
+    try:
+        d = sb.driver
+        if getattr(d, "_is_using_uc", None) and hasattr(d, "is_connected") and not d.is_connected():
+            d.connect()
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _mouse_click(sb, x, y):
+    """按顶层视口坐标做一次真实鼠标点击 (iframe 里的元素同样有效)"""
+    try:
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+    except Exception:
+        pass
+    sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent",
+                              {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
+    sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent",
+                              {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
+
+
+def _wait_ad_gone(sb, secs=3.0) -> bool:
+    end = time.time() + secs
+    while time.time() < end:
+        if not is_ad_vignette(sb):
+            return True
+        time.sleep(0.4)
+    return not is_ad_vignette(sb)
+
+
+def close_ad_vignette(sb, attempts=3) -> bool:
+    """盖着广告弹窗就点 Close 关掉; 没有弹窗直接返回 True。插页消失才算成功。"""
+    if not is_ad_vignette(sb):
+        return True
+    # 切 iframe 必须走 WebDriver: 先连上 chromedriver, 结束后恢复原状态
+    was_connected = _uc_connect(sb)
+    try:
+        return _close_ad_vignette(sb, attempts)
+    finally:
+        if not was_connected:
+            try:
+                sb.disconnect()
+            except Exception:
+                pass
+
+
+def _close_ad_vignette(sb, attempts=3) -> bool:
+    try:
+        main = sb.driver.current_window_handle
+    except Exception:
+        main = None
+    for i in range(attempts):
         try:
             sb.switch_to_default_content()
         except Exception:
             pass
-        if clicked:
-            return True
-    return False
+        pos = None
+        try:
+            pos = _click_ad_close(sb)
+        except Exception as e:
+            print(f"⚠️ 点击广告 Close 出错: {type(e).__name__}: {str(e)[:80]}")
+        if pos is not None:
+            print(f"🖱️ 已点击广告弹窗的 Close ({pos[0]:.0f}, {pos[1]:.0f}) {pos[2] if len(pos) > 2 else ''}")
+            if _wait_ad_gone(sb, 3):
+                break
+            # 元素点击没关掉: 弹窗还在, 在 Close 文字处再点一次真实鼠标
+            try:
+                _mouse_click(sb, pos[0], pos[1])
+                print(f"🖱️ 坐标点击广告弹窗的 Close ({pos[0]:.0f}, {pos[1]:.0f})")
+                if _wait_ad_gone(sb, 3):
+                    break
+            except Exception as e:
+                print(f"⚠️ 鼠标点击失败: {e}")
+        else:
+            print("ℹ️ 广告弹窗里暂未找到 Close 按钮")
+            if _wait_ad_gone(sb, 2):
+                break
+        if i < attempts - 1:
+            print("⏳ 广告弹窗还没关掉 (Close 可能在进度条走完前无效), 重试...")
+    if main is not None:
+        _close_extra_tabs(sb, main)
+    ok = not is_ad_vignette(sb)
+    print("✅ 广告弹窗已关闭" if ok else "❌ 广告弹窗未能关闭")
+    return ok
 
 
-def close_ad_vignette(sb) -> bool:
+def _close_extra_tabs(sb, main):
+    """误点到广告会开新标签页, 关掉多余的标签页并切回原页面"""
     try:
-        if js(sb, AD_VIGNETTE_CLOSE_JS, False):
-            return True
+        handles = sb.driver.window_handles
+    except Exception:
+        return
+    for h in handles:
+        if h != main:
+            try:
+                sb.driver.switch_to.window(h)
+                sb.driver.close()
+            except Exception:
+                pass
+    try:
+        sb.driver.switch_to.window(main)
     except Exception:
         pass
-    return _close_ad_in_iframes(sb)
+
+
+_AD_DIAG_JS = """
+var out = [];
+var ifr = document.querySelectorAll('iframe, fencedframe');
+for (var i = 0; i < ifr.length; i++) {
+    var r = ifr[i].getBoundingClientRect();
+    out.push(ifr[i].tagName + ' ' + Math.round(r.width) + 'x' + Math.round(r.height)
+             + ' id=' + (ifr[i].id || '').slice(0, 60) + ' src=' + (ifr[i].src || '').slice(0, 80));
+}
+return out.join('\\n');
+"""
+
+
+def _diag_ad(sb):
+    """广告关不掉时打印现场: 页面上各个 iframe 的尺寸和来源"""
+    for line in str(js(sb, _AD_DIAG_JS, "")).splitlines():
+        print("   [ad-diag] " + line)
+
+
+def ensure_no_ad(sb, renew_selector=None) -> bool:
+    """点外部续期按钮后可能盖着 Google 广告弹窗: 检测到就点 Close 关掉, 没有就跳过。
+    关不掉时刷新页面并重新点击续期按钮 (传了 renew_selector 才做)。"""
+    for _ in range(3):
+        if not is_ad_vignette(sb):
+            return True
+        print("🖼️ 检测到广告弹窗, 尝试点击 Close 关闭...")
+        try:
+            sb.save_screenshot("ad_vignette.png")   # 留档: 广告长什么样
+        except Exception:
+            pass
+        if close_ad_vignette(sb):
+            return True
+        _diag_ad(sb)
+        if not renew_selector:
+            return False
+        print("🔄 刷新页面并重新点击续期按钮...")
+        try:
+            sb.refresh()
+            sb.wait_for_ready_state_complete()
+        except Exception:
+            pass
+        sb.sleep(3)
+        try:
+            sb.click(renew_selector)
+            sb.sleep(6)
+        except Exception as e:
+            print(f"⚠️ 重新点击续期按钮失败: {e}")
+    return not is_ad_vignette(sb)
 
 
 def wait_turnstile_present(sb, timeout=12, interval=1.0) -> bool:
@@ -564,6 +741,8 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
         if time.time() >= next_click:
             clicks += 1
             apply_timezone(sb)  # 时区覆盖可能在点击/重连后丢失, 每轮重设
+            if is_ad_vignette(sb):   # 广告弹窗盖住验证框时先关掉
+                ensure_no_ad(sb)
             st = js(sb, TURNSTILE_STATE_JS, {}) or {}
             print(f"🔎 第 {clicks} 轮状态: present={st.get('present')} iframe={st.get('iframe')} "
                   f"wrap={st.get('wrapRect')} box={st.get('box')} token={st.get('token')} "
@@ -656,7 +835,7 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-SCRIPT_VERSION = "2026-12-24-swiftshader-tz-v2"
+SCRIPT_VERSION = "2026-12-26-ad-close-v3"
 
 
 # 主流程
@@ -800,42 +979,14 @@ def main():
             try:
                 sb.sleep(2)
                 sb.click(outer_renew_selector)
-                sb.sleep(5)
-                print("🔄 刷新页面清除可能的广告插页...")
-                sb.refresh()
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                print("🔄 重新点击外部续期按钮, 等待验证窗口...")
-                sb.click(outer_renew_selector)
-                sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
+                sb.sleep(6)
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
                 return
 
-            # 点击续期按钮后偶尔弹出广告插页 (google_vignette): 先点 Close,
-            # 关不掉就刷新页面并重新点击续期按钮
-            for _ in range(3):
-                if not is_ad_vignette(sb):
-                    break
-                print("🖼️ 检测到广告插页 (google_vignette), 尝试点击 Close 关闭...")
-                clicked_close = close_ad_vignette(sb)
-                sb.sleep(2)
-                if clicked_close and not is_ad_vignette(sb):
-                    print("✅ 广告插页已关闭")
-                    break
-                print("🔄 关闭失败, 刷新页面并重新点击续期按钮...")
-                try:
-                    sb.refresh()
-                    sb.wait_for_ready_state_complete()
-                except Exception:
-                    pass
-                sb.sleep(3)
-                try:
-                    sb.click(outer_renew_selector)
-                    sb.sleep(10)
-                except Exception as e:
-                    print(f"⚠️ 重新点击续期按钮失败: {e}")
+            # 点击后偶尔盖着 Google 广告弹窗: 检测到就点它的 Close 关闭, 没有就跳过
+            ensure_no_ad(sb, outer_renew_selector)
 
             # 有时会先弹出 "Ads keep the free plan free" 提示框, 需先点
             # "Continue with the free plan" 才能进入续期弹窗 (有时不弹, 直接进弹窗)
@@ -861,6 +1012,9 @@ def main():
                 if js(sb, TURNSTILE_EXISTS_JS, False):
                     break
                 sb.sleep(1)
+
+            # 点 "Continue with the free plan" 后也可能再弹广告, 处理 Turnstile 前再确认一次
+            ensure_no_ad(sb)
 
             # 处理弹窗中的 Turnstile —— 与登录界面同一套 solve_turnstile 逻辑
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
