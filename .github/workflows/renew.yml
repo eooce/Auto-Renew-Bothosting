@@ -45,16 +45,17 @@ jobs:
         run: |
           python app.py
 
-      - name: 📤 上传 Turnstile 调试截图
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: turnstile-debug
-          path: |
-            turnstile_debug.png
-            turnstile_after.png
-            turnstile_failed.png
-          if-no-files-found: ignore
+      # - name: 📤 上传 Turnstile 调试截图
+      #   if: always()
+      #   uses: actions/upload-artifact@v6
+      #   with:
+      #     name: turnstile-debug
+      #     path: |
+      #       turnstile_debug.png
+      #       turnstile_after.png
+      #       turnstile_failed.png
+      #       ad_vignette.png
+      #     if-no-files-found: ignore
 
       - name: 🧽 清理进程和临时文件
         if: always()
