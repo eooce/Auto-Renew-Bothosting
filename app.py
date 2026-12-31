@@ -141,8 +141,11 @@ function boxFromTokenInput() {
 }
 var hit = findWidget(document) || boxFromTokenInput();
 if (!hit) return null;
+try { hit.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) {}
 var hr = hit.getBoundingClientRect();
-return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2),
+        w: Math.round(hr.width), h: Math.round(hr.height),
+        vw: window.innerWidth, vh: window.innerHeight};
 """
 
 # Turnstile 脚本异步渲染，轮询等待组件出现
@@ -223,7 +226,7 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         bar = int(parts[2] or 800) - int(parts[3] or 768)
         ax = int(coords["cx"]) + sx
         ay = int(coords["cy"]) + sy + bar
-        print(f"🖱️ 底层点击 Turnstile ({ax}, {ay})")
+        print(f"🖱️ 底层点击 Turnstile ({ax}, {ay}) 组件 {coords.get('w')}x{coords.get('h')} 视口 {coords.get('vw')}x{coords.get('vh')}")
         _xdotool_click(ax, ay)
         time.sleep(3)
         return True
@@ -253,30 +256,57 @@ def click_turnstile(sb) -> bool:
         print(f"⚠️ click_captcha 出错: {e}")
     return False
 
-def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
+def try_turnstile_execute(sb) -> bool:
+    """让 managed 模式的 Turnstile 自行验证一次，不用鼠标点击。
+    已在验证中或已通过时调用无害，返回 True 表示已触发。"""
+    try:
+        r = js(sb, """
+            try { if (window.turnstile && window.turnstile.execute) { window.turnstile.execute(); return 'executed'; } } catch (e) { return 'error:' + e; }
+            return 'no-api';
+        """, "")
+        print(f"ℹ️ turnstile.execute: {r}")
+        return r == "executed"
+    except Exception as e:
+        print(f"⚠️ turnstile.execute 调用失败: {e}")
+        return False
+
+def solve_turnstile(sb, timeout=150, tag="Turnstile", first_wait=8, shot="turnstile") -> bool:
     if turnstile_token(sb):
         return True
+    # 先让组件自行验证（managed 模式常自动通过），再考虑鼠标点击
+    try_turnstile_execute(sb)
 
     deadline = time.time() + timeout
+    # 点一次之后等足 30 秒再点下一次：验证进行中重复点击会打断它
     next_click = time.time() + first_wait
     clicks = 0
+    max_clicks = 3
     while time.time() < deadline:
         if turnstile_token(sb):
             print(f"✅ {tag}已通过(已获取 token)")
             return True
-        if time.time() >= next_click:
+        if time.time() >= next_click and clicks < max_clicks:
             clicks += 1
             print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
             click_turnstile(sb)
-            next_click = time.time() + 10 + random.uniform(0, 3)
+            next_click = time.time() + 30
         time.sleep(2)
     ok = bool(turnstile_token(sb))
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
+    if not ok:
+        print("   [diag] 超时仍未拿到 token，现场诊断:")
+        diag_turnstile_dom(sb)
+        shot_file = f"turnstile_failed_{shot}.png"
+        try:
+            sb.save_screenshot(shot_file)
+            print(f"   [diag] 已保存截图: {shot_file}")
+        except Exception as e:
+            print(f"   [diag] 截图保存失败: {e}")
     return ok
 
-def handle_turnstile(sb) -> bool:
+def handle_turnstile(sb, tag="Turnstile", shot="turnstile") -> bool:
     print("🛡️ 处理 Turnstile 验证...")
-    return solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8)
+    return solve_turnstile(sb, timeout=150, tag=tag, first_wait=8, shot=shot)
     
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
@@ -366,57 +396,72 @@ def main():
             print(f"⚠️ 获取出口 IP 失败: {e}")
 
         login_ok = False
+        last_login_error = ""
 
         # 账号密码登录（密码不过期，唯一登录方式；整段兜异常，失败只标记 login_ok=False 走统一失败通知）
+        # 登录失败可重试：站点偶尔在提交后把会话弹回登录页并带 error= 参数（如 error=disconnect），
+        # 重新加载登录页再试一次往往能过去；3 次都不过再报失败。
         if EMAIL and PASSWORD:
-            print("🚀 启动浏览器...")
-            try:
-                print(f"🌐 访问 {BASE_URL}/login")
-                sb.open(f"{BASE_URL}/login")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
-                sb.sleep(12)  # 等待页面加载
-                print(f"📧 填写邮箱...")
-                sb.input('input[type="email"]', EMAIL)
-                sb.sleep(1)
-                print(f"🔑 填写密码...")
-                sb.input('input[type="password"]', PASSWORD)
-                sb.sleep(3)
+            for attempt in range(1, 4):
+                print(f"🚀 启动浏览器...（登录尝试 {attempt}/3）")
+                try:
+                    print(f"🌐 访问 {BASE_URL}/login")
+                    sb.open(f"{BASE_URL}/login")
+                    sb.wait_for_ready_state_complete()
+                    sb.sleep(3)
+                    sb.click('button[type="submit"]') # 点击 Continue with email 按钮
+                    sb.sleep(12)  # 等待页面加载
+                    print(f"📧 填写邮箱...")
+                    sb.input('input[type="email"]', EMAIL)
+                    sb.sleep(1)
+                    print(f"🔑 填写密码...")
+                    sb.input('input[type="password"]', PASSWORD)
+                    sb.sleep(3)
 
-                if wait_turnstile_present(sb):
-                    if not handle_turnstile(sb):
-                        print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
-                        try:
-                            sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
-                            sb.sleep(4)
-                        except Exception as e:
-                            print(f"⚠️ 兜底点击失败: {e}")
-                        # sb.save_screenshot("turnstile_failed.png")
-                else:
-                    print("ℹ️ 未检测到 Turnstile")
-                sb.sleep(1)
-                sb.click('button[type="submit"]') # 点击登录按钮
-                print("🖱️ 点击按钮提交登录")
-                sb.sleep(6)  # 等待页面加载
-                sb.wait_for_ready_state_complete()
-                sb.open(f"{BASE_URL}/dash/billings")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                current_url = sb.get_current_url()
-                current_title = sb.get_title()
-                print(f"📝 当前URL: {current_url}, Title: {current_title}")
+                    if wait_turnstile_present(sb):
+                        if not handle_turnstile(sb, tag="登录", shot="login"):
+                            print("❌ 登录界面的 Turnstile 验证失败，尝试兜底点击...")
+                            try:
+                                sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
+                                sb.sleep(4)
+                            except Exception as e:
+                                print(f"⚠️ 兜底点击失败: {e}")
+                            try:
+                                sb.save_screenshot("turnstile_failed_login.png")
+                            except Exception:
+                                pass
+                    else:
+                        print("ℹ️ 未检测到 Turnstile")
+                    sb.sleep(1)
+                    sb.click('button[type="submit"]') # 点击登录按钮
+                    print("🖱️ 提交登录按钮")
+                    sb.sleep(6)  # 等待页面加载
+                    sb.wait_for_ready_state_complete()
+                    sb.open(f"{BASE_URL}/dash/billings")
+                    sb.wait_for_ready_state_complete()
+                    sb.sleep(3)
+                    current_url = sb.get_current_url()
+                    current_title = sb.get_title()
+                    print(f"📝 当前URL: {current_url}, Title: {current_title}")
 
-                if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
-                    login_ok = True
-                    print("✅ Password 登录成功,当前已到达账单页")
-                else:
-                    print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
-            except Exception as e:
-                    print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+                    if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
+                        login_ok = True
+                        print("✅ Password 登录成功,当前已到达账单页")
+                        break
+                    else:
+                        m = re.search(r"[?&]error=([^&]+)", current_url)
+                        last_login_error = m.group(1) if m else "unknown"
+                        print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}（error={last_login_error}）")
+                except Exception as e:
+                    last_login_error = f"{type(e).__name__}: {str(e)[:150]}"
+                    print(f"❌ Password 登录过程异常: {last_login_error}")
+
+                if not login_ok and attempt < 3:
+                    print("⏳ 10 秒后重试登录...")
+                    sb.sleep(10)
 
         if not login_ok:
-            send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
+            send_telegram_message(format_notification("❌ 登录失败", error=f"Password 登录失败（error={last_login_error}，已重试 3 次）"))
             return
 
         # 提取当前到期日期
@@ -472,7 +517,7 @@ def main():
             # 处理弹窗中的 Turnstile
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
             if wait_turnstile_present(sb):
-                turnstile_passed = handle_turnstile(sb)
+                turnstile_passed = handle_turnstile(sb, tag="续期", shot="renew")
                 if not turnstile_passed:
                     print("❌ Turnstile 验证失败，尝试兜底点击...")
                     try:
@@ -481,7 +526,10 @@ def main():
                         turnstile_passed = bool(turnstile_token(sb))
                     except Exception as e:
                         print(f"⚠️ 兜底点击失败: {e}")
-                    # sb.save_screenshot("turnstile_failed.png")
+                    try:
+                        sb.save_screenshot("turnstile_failed_renew.png")
+                    except Exception:
+                        pass
             else:
                 print("ℹ️ 未检测到 Turnstile")
 
